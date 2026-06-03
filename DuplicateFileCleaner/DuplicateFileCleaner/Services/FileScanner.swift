@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
+import Combine
 
-@MainActor
 class FileScanner: ObservableObject {
     @Published var isScanning = false
     @Published var progress: Double = 0
@@ -12,31 +12,40 @@ class FileScanner: ObservableObject {
     @Published var errorMessage: String?
 
     private var scanTask: Task<Void, Never>?
+    private let progressQueue = DispatchQueue(label: "com.dupcleaner.progress")
+    private var lastProgressUpdate: TimeInterval = 0
+    private let progressThrottle: TimeInterval = 0.1
 
     func startScan(directory: URL) {
         cancelScan()
-        scanTask = Task {
-            await performScan(directory: directory)
+        scanTask = Task.detached(priority: .userInitiated) { [weak self] in
+            await self?.performScan(directory: directory)
         }
     }
 
     func cancelScan() {
         scanTask?.cancel()
         scanTask = nil
-        isScanning = false
+        Task { @MainActor in
+            isScanning = false
+        }
     }
 
     private func performScan(directory: URL) async {
-        isScanning = true
-        progress = 0
-        scannedFileCount = 0
-        totalFileCount = 0
-        currentScanningPath = ""
-        duplicateGroups = []
-        errorMessage = nil
+        await MainActor.run {
+            isScanning = true
+            progress = 0
+            scannedFileCount = 0
+            totalFileCount = 0
+            currentScanningPath = ""
+            duplicateGroups = []
+            errorMessage = nil
+        }
 
         defer {
-            isScanning = false
+            Task { @MainActor in
+                isScanning = false
+            }
         }
 
         let accessing = directory.startAccessingSecurityScopedResource()
@@ -45,17 +54,22 @@ class FileScanner: ObservableObject {
         }
 
         let fileURLs = collectFiles(in: directory)
-        totalFileCount = fileURLs.count
 
-        if totalFileCount == 0 {
-            errorMessage = "未找到任何文件"
+        await MainActor.run {
+            totalFileCount = fileURLs.count
+        }
+
+        if fileURLs.isEmpty {
+            await MainActor.run {
+                errorMessage = "未找到任何文件"
+            }
             return
         }
 
         var sizeMap: [Int64: [URL]] = [:]
 
         for url in fileURLs {
-            guard !Task.isCancelled else { return }
+            if Task.isCancelled { return }
             do {
                 let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
                 if let size = attrs[.size] as? Int64 {
@@ -66,18 +80,20 @@ class FileScanner: ObservableObject {
 
         let potentialDuplicates = sizeMap.filter { $0.value.count > 1 }
         var hashMap: [String: [FileItem]] = [:]
+        var localScannedCount = 0
+        let totalToScan = potentialDuplicates.values.flatMap { $0 }.count
 
         for (_, urls) in potentialDuplicates {
             for url in urls {
-                guard !Task.isCancelled else { return }
-                currentScanningPath = url.path
+                if Task.isCancelled { return }
+
+                updateProgress(path: url.path, count: localScannedCount, total: totalToScan)
 
                 if let fileItem = computeHash(for: url) {
                     hashMap[fileItem.hashValue, default: []].append(fileItem)
                 }
 
-                scannedFileCount += 1
-                progress = Double(scannedFileCount) / Double(totalFileCount)
+                localScannedCount += 1
             }
         }
 
@@ -95,8 +111,27 @@ class FileScanner: ObservableObject {
 
         groups.sort { $0.fileSize > $1.fileSize }
 
-        duplicateGroups = groups
-        currentScanningPath = ""
+        await MainActor.run {
+            duplicateGroups = groups
+            currentScanningPath = ""
+            progress = 1.0
+        }
+    }
+
+    private func updateProgress(path: String, count: Int, total: Int) {
+        let now = Date.timeIntervalSinceReferenceDate
+        progressQueue.sync {
+            guard now - lastProgressUpdate >= progressThrottle else { return }
+            lastProgressUpdate = now
+
+            Task { @MainActor in
+                currentScanningPath = path
+                scannedFileCount = count
+                if total > 0 {
+                    progress = Double(count) / Double(total)
+                }
+            }
+        }
     }
 
     private func collectFiles(in directory: URL) -> [URL] {
@@ -110,7 +145,7 @@ class FileScanner: ObservableObject {
         ) else { return files }
 
         for case let url as URL in enumerator {
-            guard !Task.isCancelled else { return files }
+            if Task.isCancelled { return files }
             do {
                 let resourceValues = try url.resourceValues(forKeys: [.isRegularFileKey])
                 if resourceValues.isRegularFile == true {
@@ -124,9 +159,26 @@ class FileScanner: ObservableObject {
 
     private func computeHash(for url: URL) -> FileItem? {
         do {
-            let data = try Data(contentsOf: url)
-            let sha256 = SHA256.hash(data: data)
-            let hashString = sha256.compactMap { String(format: "%02x", $0) }.joined()
+            let fileHandle = try FileHandle(forReadingFrom: url)
+            defer { try? fileHandle.close() }
+
+            var hasher = SHA256()
+            let bufferSize = 1024 * 1024
+            var autoreleaseCounter = 0
+
+            while true {
+                if Task.isCancelled { return nil }
+                autoreleaseCounter += 1
+                if autoreleaseCounter % 10 == 0 {
+                    autoreleasepool {}
+                }
+                let data = fileHandle.readData(ofLength: bufferSize)
+                if data.isEmpty { break }
+                hasher.update(data: data)
+            }
+
+            let digest = hasher.finalize()
+            let hashString = digest.compactMap { String(format: "%02x", $0) }.joined()
 
             let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
             let size = attrs[.size] as? Int64 ?? 0
@@ -145,6 +197,7 @@ class FileScanner: ObservableObject {
         }
     }
 
+    @MainActor
     func deleteSelectedFiles() -> (deleted: Int, freed: Int64) {
         var deletedCount = 0
         var freedSpace: Int64 = 0
@@ -172,18 +225,21 @@ class FileScanner: ObservableObject {
         return (deletedCount, freedSpace)
     }
 
+    @MainActor
     func selectAllDuplicates() {
         for i in duplicateGroups.indices {
             duplicateGroups[i].selectAllExceptFirst()
         }
     }
 
+    @MainActor
     func deselectAll() {
         for i in duplicateGroups.indices {
             duplicateGroups[i].deselectAll()
         }
     }
 
+    @MainActor
     func sortBySize(ascending: Bool) {
         if ascending {
             duplicateGroups.sort { $0.fileSize < $1.fileSize }
@@ -192,6 +248,7 @@ class FileScanner: ObservableObject {
         }
     }
 
+    @MainActor
     func sortByCount(ascending: Bool) {
         if ascending {
             duplicateGroups.sort { $0.files.count < $1.files.count }
@@ -200,6 +257,7 @@ class FileScanner: ObservableObject {
         }
     }
 
+    @MainActor
     func sortByWastedSpace(ascending: Bool) {
         if ascending {
             duplicateGroups.sort { $0.wastedSpace < $1.wastedSpace }
